@@ -98,20 +98,84 @@ function buildReplayedCommitMessage(rawMessage, author) {
   return `${cleanMsg}\n\n${trailer}`;
 }
 
-async function patchBranchRefWithScopedRulesetWindow({
+const UPDATE_REF_CAS_MUTATION = `
+  mutation UpdateBranchRefCas(
+    $repositoryId: ID!
+    $refName: GitRefname!
+    $afterOid: GitObjectID!
+    $beforeOid: GitObjectID!
+    $force: Boolean!
+  ) {
+    updateRefs(
+      input: {
+        repositoryId: $repositoryId
+        refUpdates: [{ name: $refName, afterOid: $afterOid, beforeOid: $beforeOid, force: $force }]
+      }
+    ) {
+      clientMutationId
+    }
+  }
+`;
+
+const REPOSITORY_ID_QUERY = `
+  query ResolveRepositoryNodeId($owner: String!, $name: String!) {
+    repository(owner: $owner, name: $name) {
+      id
+    }
+  }
+`;
+
+async function patchBranchRefDirect({
   repoBase,
+  owner = "",
+  repo = "",
   rest,
+  graphql = null,
   targetBranch,
   nextSha,
+  expectedOldSha = "",
   force,
-  protectedMainBranch = "main",
-  releaseStem = "release",
-  hotfixStem = null,
-  allowScopedRulesetWindow = false,
 }) {
+  // Never disable repository-wide Branch Rulesets (`enforcement: "disabled"`), and never issue an
+  // unanchored forced REST ref overwrite that could discard concurrent pushes.
+  if (force) {
+    const cleanExpectedOld = String(expectedOldSha || "").trim();
+    if (!cleanExpectedOld) return false;
+    if (cleanExpectedOld === nextSha) {
+      const sameRes = await rest(`${repoBase}/git/ref/heads/${encodeRef(targetBranch)}`);
+      const sameSha =
+        sameRes.ok && typeof sameRes.data?.object?.sha === "string"
+          ? sameRes.data.object.sha.trim()
+          : "";
+      return sameSha === nextSha;
+    }
+    if (typeof graphql !== "function") return false;
+
+    const repoRes = await rest(repoBase);
+    let repositoryId =
+      repoRes.ok && typeof repoRes.data?.node_id === "string" ? repoRes.data.node_id.trim() : "";
+    if (!repositoryId && owner && repo) {
+      const idRes = await graphql(REPOSITORY_ID_QUERY, { owner, name: repo });
+      repositoryId =
+        idRes?.ok && typeof idRes?.data?.repository?.id === "string"
+          ? idRes.data.repository.id.trim()
+          : "";
+    }
+    if (!repositoryId) return false;
+
+    const casRes = await graphql(UPDATE_REF_CAS_MUTATION, {
+      repositoryId,
+      refName: `refs/heads/${targetBranch}`,
+      afterOid: nextSha,
+      beforeOid: cleanExpectedOld,
+      force: true,
+    });
+    return Boolean(casRes?.ok && casRes?.data?.updateRefs);
+  }
+
   const direct = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
     method: "PATCH",
-    body: { sha: nextSha, force },
+    body: { sha: nextSha, force: false },
   });
   if (direct.ok) return true;
 
@@ -120,92 +184,16 @@ async function patchBranchRefWithScopedRulesetWindow({
     recheckRes.ok && typeof recheckRes.data?.object?.sha === "string"
       ? recheckRes.data.object.sha.trim()
       : "";
-  if (recheck === nextSha) return true;
-
-  if (!allowScopedRulesetWindow || targetBranch === protectedMainBranch) {
-    return false;
-  }
-
-  const listRs = await rest(`${repoBase}/rulesets?per_page=100`);
-  if (!listRs.ok || !Array.isArray(listRs.data)) return false;
-  const relPrefix = `${releaseStem || "release"}/`;
-  const hfPrefix = hotfixStem ? `${hotfixStem}/` : "hotfix/";
-  const expectedNames = new Set([
-    `Eggy ${targetBranch} Protection`,
-    `eggy-${targetBranch}-governance`,
-    ...(targetBranch === "chore/dependabot" || /^chore\/.*dependabot/i.test(targetBranch)
-      ? ["Eggy dependabot Pool Protection"]
-      : []),
-    ...(targetBranch.startsWith("release/") ||
-    targetBranch.startsWith("hotfix/") ||
-    targetBranch.startsWith(relPrefix) ||
-    targetBranch.startsWith(hfPrefix) ||
-    (hotfixStem && targetBranch === hotfixStem)
-      ? ["Eggy release Protection"]
-      : []),
-  ]);
-  const matchedRs = listRs.data.filter(
-    (r) =>
-      typeof r?.id === "number" &&
-      r?.target !== "tag" &&
-      typeof r?.name === "string" &&
-      expectedNames.has(r.name) &&
-      r.name !== `Eggy ${protectedMainBranch} Protection` &&
-      r.name !== `eggy-${protectedMainBranch}-governance`
-  );
-  if (matchedRs.length === 0) return false;
-
-  const snapshots = [];
-  try {
-    for (const item of matchedRs) {
-      const rsId = item.id;
-      const fullRs = await rest(`${repoBase}/rulesets/${rsId}`);
-      if (fullRs.ok && fullRs.data && fullRs.data.enforcement === "active") {
-        const cleanPayload = {
-          name: fullRs.data.name,
-          target: fullRs.data.target ?? "branch",
-          enforcement: "active",
-          bypass_actors: Array.isArray(fullRs.data.bypass_actors)
-            ? fullRs.data.bypass_actors
-            : [],
-          conditions: fullRs.data.conditions,
-          rules: fullRs.data.rules,
-        };
-        snapshots.push({ id: rsId, payload: cleanPayload });
-        await rest(`${repoBase}/rulesets/${rsId}`, {
-          method: "PUT",
-          body: { ...cleanPayload, enforcement: "disabled" },
-        });
-      }
-    }
-    const retried = await rest(`${repoBase}/git/refs/heads/${encodeRef(targetBranch)}`, {
-      method: "PATCH",
-      body: { sha: nextSha, force },
-    });
-    return retried.ok;
-  } finally {
-    for (const snap of snapshots) {
-      for (let restoreTry = 0; restoreTry < 3; restoreTry += 1) {
-        const restored = await rest(`${repoBase}/rulesets/${snap.id}`, {
-          method: "PUT",
-          body: snap.payload,
-        }).catch(() => ({ ok: false }));
-        if (restored.ok) break;
-      }
-    }
-  }
+  return recheck === nextSha;
 }
 
 async function syncBranchOntoBaseZeroCommit({
   repository,
   rest,
+  graphql = null,
   baseBranch,
   baseSha = "",
   targetBranch,
-  protectedMainBranch = "main",
-  releaseStem = "release",
-  hotfixStem = null,
-  allowScopedRulesetWindow = false,
 }) {
   if (!repository || !baseBranch || !targetBranch || baseBranch === targetBranch) {
     return { status: "skipped" };
@@ -231,17 +219,17 @@ async function syncBranchOntoBaseZeroCommit({
       : "";
   };
 
-  const patchTargetRef = async (nextSha, force) =>
-    patchBranchRefWithScopedRulesetWindow({
+  const patchTargetRef = async (nextSha, force, expectedOldSha = "") =>
+    patchBranchRefDirect({
       repoBase,
+      owner: rawOwner,
+      repo: rawRepo,
       rest,
+      graphql,
       targetBranch,
       nextSha,
+      expectedOldSha,
       force,
-      protectedMainBranch,
-      releaseStem,
-      hotfixStem,
-      allowScopedRulesetWindow,
     });
 
   for (let casAttempt = 0; casAttempt < 2; casAttempt += 1) {
@@ -336,7 +324,7 @@ async function syncBranchOntoBaseZeroCommit({
     });
 
     if (commitsToReplay.length === 0) {
-      const ok = await patchTargetRef(resolvedBaseSha, true);
+      const ok = await patchTargetRef(resolvedBaseSha, true, initialTargetSha);
       return ok
         ? { status: "fast-forwarded", sha: resolvedBaseSha, replayedCount: 0 }
         : { status: "skipped" };
@@ -450,7 +438,7 @@ async function syncBranchOntoBaseZeroCommit({
       return { status: "skipped" };
     }
 
-    const updated = await patchTargetRef(currentTip, true);
+    const updated = await patchTargetRef(currentTip, true, initialTargetSha);
     if (!updated) return { status: "skipped" };
     return {
       status: replayedCount === 0 ? "fast-forwarded" : "linear-replayed",
@@ -465,6 +453,7 @@ async function syncBranchOntoBaseZeroCommit({
 async function cascadeReplayOpenWorkBranchesOntoBase({
   repository,
   rest,
+  graphql = null,
   devBranch,
   newDevSha,
   protectedMainBranch = "main",
@@ -502,10 +491,7 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
   const seenHeads = new Set();
   const cascaded = [];
   for (const pr of items) {
-    if (!pr?.head?.repo || pr.head.repo.fork === true) continue;
-    const headRepoName =
-      typeof pr?.head?.repo?.full_name === "string" ? pr.head.repo.full_name.trim() : "";
-    if (headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
+    if (!pr?.head?.repo || pr.head.repo.fork === true || !isOpenPrItemSameRepo(pr, repository)) continue;
     const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
     if (
       !headRef ||
@@ -525,13 +511,10 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
     const outcome = await syncBranchOntoBaseZeroCommit({
       repository,
       rest,
+      graphql,
       baseBranch: devBranch,
       baseSha: newDevSha,
       targetBranch: headRef,
-      protectedMainBranch,
-      releaseStem,
-      hotfixStem,
-      allowScopedRulesetWindow: false,
     }).catch(() => ({ status: "skipped" }));
     if (outcome.status === "fast-forwarded" || outcome.status === "linear-replayed") {
       cascaded.push(headRef);
@@ -543,6 +526,7 @@ async function cascadeReplayOpenWorkBranchesOntoBase({
 async function cascadeSyncActiveReleaseBranchesOntoMain({
   repository,
   rest,
+  graphql = null,
   mainBranch,
   mainSha,
   publishedTag,
@@ -584,10 +568,7 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
     const prNum = typeof pr?.number === "number" ? pr.number : null;
     if (excludePrNumber !== null && prNum === excludePrNumber) continue;
     if (typeof pr?.base?.ref === "string" && pr.base.ref !== mainBranch) continue;
-    if (!pr?.head?.repo || pr.head.repo.fork === true) continue;
-    const headRepoName =
-      typeof pr?.head?.repo?.full_name === "string" ? pr.head.repo.full_name.trim() : "";
-    if (headRepoName.toLowerCase() !== String(repository).toLowerCase()) continue;
+    if (!pr?.head?.repo || pr.head.repo.fork === true || !isOpenPrItemSameRepo(pr, repository)) continue;
 
     const headRef = typeof pr?.head?.ref === "string" ? pr.head.ref.trim() : "";
     const headSha = typeof pr?.head?.sha === "string" ? pr.head.sha.trim() : "";
@@ -621,13 +602,10 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
     const syncOutcome = await syncBranchOntoBaseZeroCommit({
       repository,
       rest,
+      graphql,
       baseBranch: mainBranch,
       baseSha: mainSha,
       targetBranch: headRef,
-      protectedMainBranch: mainBranch,
-      releaseStem: cleanReleaseStem,
-      hotfixStem,
-      allowScopedRulesetWindow: true,
     }).catch(() => ({ status: "skipped" }));
 
     if (syncOutcome.status === "fast-forwarded" || syncOutcome.status === "linear-replayed") {
@@ -636,6 +614,7 @@ async function cascadeSyncActiveReleaseBranchesOntoMain({
         const childCascaded = await cascadeReplayOpenWorkBranchesOntoBase({
           repository,
           rest,
+          graphql,
           devBranch: headRef,
           newDevSha: syncOutcome.sha,
           protectedMainBranch: mainBranch,
@@ -1307,6 +1286,25 @@ async function findOpenIssuesByExactTitle(
   return returnSearchMeta ? { matches, incomplete } : matches;
 }
 
+function isOpenPrItemSameRepo(item, repoFullName) {
+  if (!item?.head?.repo) return false;
+  if (
+    typeof item.head.repo.id === "number" &&
+    typeof item?.base?.repo?.id === "number" &&
+    item.head.repo.id !== item.base.repo.id
+  ) {
+    return false;
+  }
+  const headRepoFullName =
+    typeof item.head.repo.full_name === "string" ? item.head.repo.full_name.trim() : "";
+  const expectedFullName = String(repoFullName || "").trim();
+  return Boolean(
+    headRepoFullName &&
+      expectedFullName &&
+      headRepoFullName.toLowerCase() === expectedFullName.toLowerCase()
+  );
+}
+
 async function findConflictingOpenPrs(gh, { currentPrNumber, issueNumber, issueTitle }) {
   const conflicts = [];
   const wantedTitle = String(issueTitle ?? "").trim();
@@ -1319,6 +1317,7 @@ async function findConflictingOpenPrs(gh, { currentPrNumber, issueNumber, issueT
     if (res.data.length === 0) break;
     for (const other of res.data) {
       if (typeof other?.number !== "number" || other.number === currentPrNumber) continue;
+      if (!isOpenPrItemSameRepo(other, gh.repository)) continue;
       const otherIssues = extractLinkedIssueNumbers(other.body || "");
       const claimsSameIssue =
         otherIssues.includes(issueNumber) ||
@@ -1336,11 +1335,7 @@ async function findConflictingOpenPrs(gh, { currentPrNumber, issueNumber, issueT
 function isOpenPrItemTrustedBot(item, targetRule, repoFullName) {
   if (!targetRule) return false;
   const headRef = typeof item?.head?.ref === "string" ? item.head.ref : "";
-  const headRepoFullName =
-    typeof item?.head?.repo?.full_name === "string" ? item.head.repo.full_name : "";
-  const isSameRepo =
-    Boolean(headRepoFullName) &&
-    headRepoFullName.toLowerCase() === String(repoFullName || "").toLowerCase();
+  const isSameRepo = isOpenPrItemSameRepo(item, repoFullName);
   const authorLogin = typeof item?.user?.login === "string" ? item.user.login : "";
   const authorType = item?.user?.type === "Bot" ? "Bot" : "User";
   return isTrustedBotPullRequest({
@@ -1401,6 +1396,7 @@ async function findBlockingActiveIntegrationPr(
     for (const item of res.data) {
       if (typeof item?.number !== "number" || item.number === currentPrNumber) continue;
       if (typeof item?.base?.ref === "string" && item.base.ref !== baseBranch) continue;
+      if (!isOpenPrItemSameRepo(item, gh.repository)) continue;
       others.push({
         number: item.number,
         title: typeof item.title === "string" ? item.title.trim() : "",
@@ -1663,7 +1659,7 @@ export async function runPrValidateMode(gh, event, config) {
   let effectiveDraft = Boolean(pr.draft);
   const eventAction = String(event?.action || "");
   const headRef = pr.head?.ref || "";
-  const isSameRepo = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
+  const isSameRepo = isOpenPrItemSameRepo(pr, pr.base?.repo?.full_name || gh.repository);
   const authorLogin = pr.user?.login || "";
   const authorType = pr.user?.type === "Bot" ? "Bot" : "User";
   const matrix =
@@ -1867,7 +1863,7 @@ export async function runPrValidateMode(gh, event, config) {
     matrix,
   });
 
-  if (isLockedQueueTarget && !isPrioritySync) {
+  if (isSameRepo && isLockedQueueTarget && !isPrioritySync) {
     const resolvedLockMode = resolveQueueLockMode(effectiveConfig);
     const blockingPr = await findBlockingActiveIntegrationPr(gh, {
       baseBranch: effectiveBaseRef,
@@ -2101,6 +2097,7 @@ async function revalidateNextQueuedPrInAction(gh, config, baseBranch, closedPrNu
       (item) =>
         typeof item?.number === "number" &&
         item.number !== closedPrNumber &&
+        isOpenPrItemSameRepo(item, gh.repository) &&
         !(Boolean(item.draft) && String(item.head?.ref || "") === config.mainBranch) &&
         !(Boolean(item.draft) && isOpenPrItemTrustedBot(item, baseRule, gh.repository))
     )
@@ -2318,6 +2315,10 @@ export async function runPrCloseMode(gh, event, config = null) {
   };
 
   if (!pr.merged) {
+    if (!isOpenPrItemSameRepo(pr, pr.base?.repo?.full_name || gh.repository)) {
+      console.log("Unmerged fork Pull Request closed; skipping queue unlock.");
+      return;
+    }
     console.log("Pull Request was not merged; checking queued PRs to unlock.");
     await cleanupClosedEphemeralBotBranch(gh, pr, config);
     await unlockNextIfNeeded();
@@ -2628,7 +2629,7 @@ export async function runPrMergeMode(gh, event, config) {
   const headSha = pr.head?.sha || "";
 
   if (isSyncDevCommand) {
-    const isSameRepoSync = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
+    const isSameRepoSync = isOpenPrItemSameRepo(pr, pr.base?.repo?.full_name || gh.repository);
     if (
       baseRef !== config.devBranch ||
       !isSameRepoSync ||
@@ -2692,13 +2693,10 @@ export async function runPrMergeMode(gh, event, config) {
     const syncRes = await syncBranchOntoBaseZeroCommit({
       repository: gh.repository,
       rest: gh.rest,
+      graphql: gh.graphql,
       baseBranch: syncSourceBranch,
       baseSha: syncSourceSha,
       targetBranch: config.devBranch,
-      protectedMainBranch: config.mainBranch,
-      releaseStem,
-      hotfixStem: config.hotfixBranch,
-      allowScopedRulesetWindow: true,
     });
 
     if (syncRes.status === "conflict") {
@@ -2720,6 +2718,7 @@ export async function runPrMergeMode(gh, event, config) {
       await cascadeReplayOpenWorkBranchesOntoBase({
         repository: gh.repository,
         rest: gh.rest,
+        graphql: gh.graphql,
         devBranch: config.devBranch,
         newDevSha: syncRes.sha,
         protectedMainBranch: config.mainBranch,
@@ -2731,13 +2730,10 @@ export async function runPrMergeMode(gh, event, config) {
       await syncBranchOntoBaseZeroCommit({
         repository: gh.repository,
         rest: gh.rest,
+        graphql: gh.graphql,
         baseBranch: config.devBranch,
         baseSha: syncRes.sha,
         targetBranch: config.dependabotPoolBranch,
-        protectedMainBranch: config.mainBranch,
-        releaseStem,
-        hotfixStem: config.hotfixBranch,
-        allowScopedRulesetWindow: true,
       }).catch(() => undefined);
     }
 
@@ -2778,7 +2774,7 @@ export async function runPrMergeMode(gh, event, config) {
 
   const prTitle = pr.title || "";
   let effectivePrBody = pr.body || "";
-  const isSameRepo = pr.head?.repo?.full_name === pr.base?.repo?.full_name;
+  const isSameRepo = isOpenPrItemSameRepo(pr, pr.base?.repo?.full_name || gh.repository);
   const authorLogin = pr.user?.login || "";
   const authorType = pr.user?.type === "Bot" ? "Bot" : "User";
 
@@ -3259,6 +3255,7 @@ async function syncBranchesAfterReleaseInAction(
     await cascadeSyncActiveReleaseBranchesOntoMain({
       repository: gh.repository,
       rest: gh.rest,
+      graphql: gh.graphql,
       mainBranch: config.mainBranch,
       mainSha,
       publishedTag: tag,
@@ -3283,13 +3280,10 @@ async function syncBranchesAfterReleaseInAction(
       const hotfixSync = await syncBranchOntoBaseZeroCommit({
         repository: gh.repository,
         rest: gh.rest,
+        graphql: gh.graphql,
         baseBranch: config.mainBranch,
         baseSha: mainSha,
         targetBranch: config.hotfixBranch,
-        protectedMainBranch: config.mainBranch,
-        releaseStem,
-        hotfixStem: config.hotfixBranch,
-        allowScopedRulesetWindow: true,
       });
       if (hotfixSync.status === "fast-forwarded" || hotfixSync.status === "linear-replayed") {
         console.log(`Synced '${config.hotfixBranch}' to '${config.mainBranch}' (${hotfixSync.sha}).`);
@@ -3306,13 +3300,10 @@ async function syncBranchesAfterReleaseInAction(
     const syncRes = await syncBranchOntoBaseZeroCommit({
       repository: gh.repository,
       rest: gh.rest,
+      graphql: gh.graphql,
       baseBranch: config.mainBranch,
       baseSha: mainSha,
       targetBranch: config.devBranch,
-      protectedMainBranch: config.mainBranch,
-      releaseStem,
-      hotfixStem: config.hotfixBranch,
-      allowScopedRulesetWindow: true,
     });
 
     if (
@@ -3325,6 +3316,7 @@ async function syncBranchesAfterReleaseInAction(
         await cascadeReplayOpenWorkBranchesOntoBase({
           repository: gh.repository,
           rest: gh.rest,
+          graphql: gh.graphql,
           devBranch: config.devBranch,
           newDevSha: syncRes.sha,
           protectedMainBranch: config.mainBranch,
@@ -3397,10 +3389,7 @@ export async function ensureTier3SyncBranchIssueAndPr({
   );
   const sameRepoOpenPrs =
     openPrsRes.ok && Array.isArray(openPrsRes.data)
-      ? openPrsRes.data.filter((p) => {
-          const full = typeof p?.head?.repo?.full_name === "string" ? p.head.repo.full_name : "";
-          return !full || full.toLowerCase() === String(repository).toLowerCase();
-        })
+      ? openPrsRes.data.filter((p) => isOpenPrItemSameRepo(p, repository))
       : [];
 
   const existingSyncPr =
@@ -3734,12 +3723,20 @@ export async function promoteSyncBranchLinearlyOntoDev({
   }
 
   if (headRef.startsWith("chore/sync-") && replayedCount > 0 && headSha !== verifiedSyncTipSha) {
-    await gh
-      .rest(`${repoBase}/git/refs/heads/${encodeRef(headRef)}`, {
-        method: "PATCH",
-        body: { sha: verifiedSyncTipSha, force: true },
-      })
-      .catch(() => undefined);
+    const syncHeadUpdated = await patchBranchRefDirect({
+      repoBase,
+      owner: rawOwner,
+      repo: rawRepo,
+      rest: gh.rest,
+      graphql: gh.graphql,
+      targetBranch: headRef,
+      nextSha: verifiedSyncTipSha,
+      expectedOldSha: headSha,
+      force: true,
+    }).catch(() => false);
+    if (!syncHeadUpdated) {
+      return { status: "skipped", reason: `Concurrent update detected on '${headRef}' during promotion.` };
+    }
     for (let p = 0; p < 3; p += 1) {
       const prCheck = await gh.rest(`${repoBase}/pulls/${prNumber}`);
       if (prCheck.ok && String(prCheck.data?.head?.sha ?? "").trim() === verifiedSyncTipSha) break;
@@ -3747,21 +3744,22 @@ export async function promoteSyncBranchLinearlyOntoDev({
     }
   }
 
+  const expectedDevSha = liveDevSha || initialDevSha;
   const casDevNow = await readDevSha();
-  if (casDevNow && liveDevSha && casDevNow !== liveDevSha) {
+  if (!casDevNow || casDevNow !== expectedDevSha) {
     return { status: "skipped", reason: `Concurrent update detected on '${config.devBranch}' during CAS check.` };
   }
 
-  const devUpdated = await patchBranchRefWithScopedRulesetWindow({
+  const devUpdated = await patchBranchRefDirect({
     repoBase,
+    owner: rawOwner,
+    repo: rawRepo,
     rest: gh.rest,
+    graphql: gh.graphql,
     targetBranch: config.devBranch,
     nextSha: finalDevSha,
+    expectedOldSha: expectedDevSha,
     force: true,
-    protectedMainBranch: config.mainBranch,
-    releaseStem,
-    hotfixStem: config.hotfixBranch,
-    allowScopedRulesetWindow: true,
   });
   if (!devUpdated) {
     return { status: "skipped", reason: `Failed to update '${config.devBranch}' ref to ${finalDevSha.slice(0, 7)}.` };
@@ -3798,6 +3796,7 @@ export async function promoteSyncBranchLinearlyOntoDev({
   const cascaded = await cascadeReplayOpenWorkBranchesOntoBase({
     repository: gh.repository,
     rest: gh.rest,
+    graphql: gh.graphql,
     devBranch: config.devBranch,
     newDevSha: finalDevSha,
     protectedMainBranch: config.mainBranch,
@@ -3809,13 +3808,10 @@ export async function promoteSyncBranchLinearlyOntoDev({
     await syncBranchOntoBaseZeroCommit({
       repository: gh.repository,
       rest: gh.rest,
+      graphql: gh.graphql,
       baseBranch: config.devBranch,
       baseSha: finalDevSha,
       targetBranch: config.dependabotPoolBranch,
-      protectedMainBranch: config.mainBranch,
-      releaseStem,
-      hotfixStem: config.hotfixBranch,
-      allowScopedRulesetWindow: true,
     }).catch(() => undefined);
   }
 
